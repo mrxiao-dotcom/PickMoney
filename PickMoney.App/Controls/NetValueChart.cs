@@ -171,13 +171,35 @@ public class NetValueChart : FrameworkElement
             drawingContext.DrawLine(baselinePen, new Point(LeftPadding, baselineY), new Point(LeftPadding + plotWidth, baselineY));
         }
 
-        // 计算点坐标
+        // 计算点坐标。X 轴按时间比例定位，避免分时点集中时挤在一天内
         var screenPoints = new Point[points.Count];
+        var minTime = points[0].Timestamp;
+        var maxTime = points[0].Timestamp;
+        for (var i = 1; i < points.Count; i++)
+        {
+            if (points[i].Timestamp < minTime)
+            {
+                minTime = points[i].Timestamp;
+            }
+
+            if (points[i].Timestamp > maxTime)
+            {
+                maxTime = points[i].Timestamp;
+            }
+        }
+
+        var timeSpan = (maxTime - minTime).TotalSeconds;
         for (var i = 0; i < points.Count; i++)
         {
-            var x = points.Count == 1
-                ? LeftPadding + plotWidth / 2
-                : LeftPadding + plotWidth * i / (points.Count - 1);
+            double x;
+            if (timeSpan <= 0 || points.Count == 1)
+            {
+                x = LeftPadding + plotWidth / 2;
+            }
+            else
+            {
+                x = LeftPadding + plotWidth * ((points[i].Timestamp - minTime).TotalSeconds / timeSpan);
+            }
 
             var ratio = (double)((points[i].NetValue - min) / (max - min));
             var y = TopPadding + plotHeight * (1 - ratio);
@@ -233,7 +255,7 @@ public class NetValueChart : FrameworkElement
             drawingContext.DrawEllipse(Brushes.White, new Pen(LineBrush, 1.8), point, 3.2, 3.2);
         }
 
-        // X 轴日期标签（首、中、尾）
+        // X 轴标签（首、中、尾）
         if (points.Count > 0)
         {
             var indexes = points.Count == 1
@@ -242,7 +264,10 @@ public class NetValueChart : FrameworkElement
 
             foreach (var index in indexes.Distinct())
             {
-                var text = points[index].Date.ToString("MM-dd", CultureInfo.InvariantCulture);
+                var text = string.IsNullOrEmpty(points[index].Label)
+                    ? points[index].Date.ToString("MM-dd", CultureInfo.InvariantCulture)
+                    : points[index].Label;
+
                 var formatted = new FormattedText(
                     text,
                     CultureInfo.InvariantCulture,

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Text.Json;
 using PickMoney.App.Models;
@@ -17,6 +18,15 @@ public sealed class NetValueHistoryService
     };
 
     private readonly string _historyDirectory;
+
+    /// <summary>
+    /// 按账户串行化所有读改写操作。
+    /// 关键：同一个账户的"读取-修改-保存"必须是一个原子操作。
+    /// 否则并发写入时（比如扫描记录今天 + 补记昨天同时进行），
+    /// 后写入的一方会基于旧快照覆盖掉另一方刚写入的记录，造成历史丢失。
+    /// </summary>
+    private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _accountGates = new();
+
     private readonly SemaphoreSlim _fileGate = new(1, 1);
 
     public NetValueHistoryService(string baseDirectory)
@@ -27,9 +37,9 @@ public sealed class NetValueHistoryService
     /// <summary>
     /// 记录当天的净值与权益。同一天重复记录会覆盖当天已有的快照。
     /// </summary>
-    public async Task RecordAsync(Guid accountId, string accountName, decimal initialCapital, decimal equity, CancellationToken cancellationToken = default)
+    public Task RecordAsync(Guid accountId, string accountName, decimal initialCapital, decimal equity, CancellationToken cancellationToken = default)
     {
-        await RecordAsync(accountId, accountName, initialCapital, equity, DateOnly.FromDateTime(DateTime.Now), cancellationToken);
+        return RecordAsync(accountId, accountName, initialCapital, equity, DateOnly.FromDateTime(DateTime.Now), cancellationToken);
     }
 
     /// <summary>
@@ -43,37 +53,79 @@ public sealed class NetValueHistoryService
             return;
         }
 
-        var history = await LoadAsync(accountId, cancellationToken);
-
-        var existing = history.Records.FirstOrDefault(item => item.Date == date);
-        if (existing is null)
+        var gate = _accountGates.GetOrAdd(accountId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        try
         {
-            history.Records.Add(new DailyNetValueRecord
+            // 读取-修改-保存全程持锁，避免并发覆盖
+            var history = await LoadInternalAsync(accountId, cancellationToken);
+
+            var netValue = equity / initialCapital;
+            var now = DateTime.Now;
+
+            var existing = history.Records.FirstOrDefault(item => item.Date == date);
+            if (existing is null)
             {
-                Date = date,
-                Equity = equity,
-                NetValue = equity / initialCapital,
-                RecordedAt = DateTime.Now
-            });
-        }
-        else
-        {
+                existing = new DailyNetValueRecord { Date = date };
+                history.Records.Add(existing);
+            }
+
             existing.Equity = equity;
-            existing.NetValue = equity / initialCapital;
-            existing.RecordedAt = DateTime.Now;
+            existing.NetValue = netValue;
+            existing.RecordedAt = now;
+
+            // 记录当天的分时快照（按小时分桶，同一小时覆盖）
+            existing.IntradayPoints ??= new List<IntradayNetValuePoint>();
+            var hourPoint = existing.IntradayPoints.FirstOrDefault(item => item.Hour == now.Hour);
+            if (hourPoint is null)
+            {
+                existing.IntradayPoints.Add(new IntradayNetValuePoint
+                {
+                    Hour = now.Hour,
+                    Equity = equity,
+                    NetValue = netValue,
+                    RecordedAt = now
+                });
+            }
+            else
+            {
+                hourPoint.Equity = equity;
+                hourPoint.NetValue = netValue;
+                hourPoint.RecordedAt = now;
+            }
+
+            existing.IntradayPoints = existing.IntradayPoints.OrderBy(item => item.Hour).ToList();
+
+            history.AccountName = accountName;
+            history.InitialCapital = initialCapital;
+
+            // 保持按日期升序
+            history.Records = history.Records.OrderBy(item => item.Date).ToList();
+
+            await SaveInternalAsync(accountId, history);
         }
-
-        history.AccountName = accountName;
-        history.InitialCapital = initialCapital;
-
-        // 保持按日期升序
-        history.Records = history.Records.OrderBy(item => item.Date).ToList();
-
-        await SaveAsync(accountId, history);
+        finally
+        {
+            gate.Release();
+        }
     }
 
     /// <summary>读取指定账户的历史记录</summary>
     public async Task<AccountNetValueHistory> LoadAsync(Guid accountId, CancellationToken cancellationToken = default)
+    {
+        var gate = _accountGates.GetOrAdd(accountId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            return await LoadInternalAsync(accountId, cancellationToken);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<AccountNetValueHistory> LoadInternalAsync(Guid accountId, CancellationToken cancellationToken)
     {
         var path = GetPath(accountId);
 
@@ -107,7 +159,7 @@ public sealed class NetValueHistoryService
         }
     }
 
-    private async Task SaveAsync(Guid accountId, AccountNetValueHistory history)
+    private async Task SaveInternalAsync(Guid accountId, AccountNetValueHistory history)
     {
         var path = GetPath(accountId);
         Directory.CreateDirectory(_historyDirectory);

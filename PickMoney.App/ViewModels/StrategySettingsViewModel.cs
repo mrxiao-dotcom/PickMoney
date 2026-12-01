@@ -5,6 +5,7 @@ public class StrategySettingsViewModel : ObservableObject
     private string _triggerDropPercent;
     private string _takeProfitMultiplier;
     private string _scanIntervalSeconds;
+    private string _equityRefreshIntervalSeconds;
     private string _feishuWebhooks;
     private string _manualSymbolsInput;
     private bool? _dialogResult;
@@ -14,13 +15,15 @@ public class StrategySettingsViewModel : ObservableObject
         string takeProfitMultiplier,
         string scanIntervalSeconds,
         string feishuWebhooks,
-        string manualSymbolsInput)
+        string manualSymbolsInput,
+        string equityRefreshIntervalSeconds = "30")
     {
         _triggerDropPercent = triggerDropPercent;
         _takeProfitMultiplier = takeProfitMultiplier;
         _scanIntervalSeconds = scanIntervalSeconds;
         _feishuWebhooks = feishuWebhooks;
         _manualSymbolsInput = manualSymbolsInput;
+        _equityRefreshIntervalSeconds = equityRefreshIntervalSeconds;
 
         SaveCommand = new RelayCommand(_ => Save());
         CancelCommand = new RelayCommand(_ => Cancel());
@@ -45,6 +48,13 @@ public class StrategySettingsViewModel : ObservableObject
     {
         get => _scanIntervalSeconds;
         set => SetProperty(ref _scanIntervalSeconds, value);
+    }
+
+    /// <summary>账户权益刷新间隔（秒）</summary>
+    public string EquityRefreshIntervalSeconds
+    {
+        get => _equityRefreshIntervalSeconds;
+        set => SetProperty(ref _equityRefreshIntervalSeconds, value);
     }
 
     public string FeishuWebhooks

@@ -152,6 +152,9 @@ public class AccountViewModel : ObservableObject
         HasEquity = true;
     }
 
+    /// <summary>手动刷新该账户权益的命令，由主窗口注入</summary>
+    public RelayCommand? RefreshEquityCommand { get; set; }
+
     private void NotifyEquityChanged()
     {
         OnPropertyChanged(nameof(NetValue));

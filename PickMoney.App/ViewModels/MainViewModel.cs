@@ -16,11 +16,13 @@ public class MainViewModel : ObservableObject
     private readonly NotificationService _notificationService;
     private readonly NetValueHistoryService _netValueHistoryService;
     private readonly DispatcherTimer _scanTimer;
+    private readonly DispatcherTimer _equityTimer;
     private readonly StringBuilder _logTextBuilder = new();
     private AppConfig _currentConfig = new();
     private string _triggerDropPercent = "3";
     private string _takeProfitMultiplier = "1.03";
     private string _scanIntervalSeconds = "60";
+    private string _equityRefreshIntervalSeconds = "30";
     private string _feishuWebhooks = string.Empty;
     private string _manualSymbolsInput = string.Empty;
     private string _logText = string.Empty;
@@ -32,6 +34,7 @@ public class MainViewModel : ObservableObject
     private int _selectedAccountPositionSymbolCount;
     private bool _isRunning;
     private bool _isImportingManualSymbols;
+    private bool _equityRefreshing;
     private AccountViewModel? _selectedAccount;
     private PositionViewModel? _selectedPosition;
     private CancellationTokenSource? _scanCancellation;
@@ -64,6 +67,10 @@ public class MainViewModel : ObservableObject
 
         _scanTimer = new DispatcherTimer();
         _scanTimer.Tick += async (_, _) => await ExecuteScanAsync();
+
+        // 账户权益独立定时刷新：不依赖扫描是否启动，保证界面上的权益/净值始终是最新的
+        _equityTimer = new DispatcherTimer();
+        _equityTimer.Tick += async (_, _) => await RefreshAllAccountEquityAsync();
     }
 
     public ObservableCollection<AccountViewModel> Accounts { get; }
@@ -121,6 +128,20 @@ public class MainViewModel : ObservableObject
         }
     }
 
+    /// <summary>账户权益刷新间隔（秒）</summary>
+    public string EquityRefreshIntervalSeconds
+    {
+        get => _equityRefreshIntervalSeconds;
+        set
+        {
+            if (SetProperty(ref _equityRefreshIntervalSeconds, value))
+            {
+                OnPropertyChanged(nameof(StrategySummary));
+                ApplyEquityTimerInterval();
+            }
+        }
+    }
+
     public string FeishuWebhooks
     {
         get => _feishuWebhooks;
@@ -146,7 +167,7 @@ public class MainViewModel : ObservableObject
         }
     }
 
-    public string StrategySummary => $"触发跌幅 {TriggerDropPercent}% · 目标涨幅倍数 {TakeProfitMultiplier} 倍 · 扫描间隔 {ScanIntervalSeconds} 秒";
+    public string StrategySummary => $"触发跌幅 {TriggerDropPercent}% · 目标涨幅倍数 {TakeProfitMultiplier} 倍 · 扫描间隔 {ScanIntervalSeconds} 秒 · 权益刷新 {EquityRefreshIntervalSeconds} 秒";
 
     public string WebhookSummary
     {
@@ -270,6 +291,10 @@ public class MainViewModel : ObservableObject
         LoadConfig(config);
         AppendExternalLog("INFO", "SYSTEM", "配置加载完成。当前使用币安实盘服务。", DateTime.Now);
         await RefreshTopDropTickersAsync();
+
+        // 启动权益定时刷新（不依赖扫描）
+        ApplyEquityTimerInterval();
+        await RefreshAllAccountEquityAsync();
     }
 
     public void AppendExternalLog(string level, string accountName, string message, DateTime? timestamp = null)
@@ -496,6 +521,67 @@ public class MainViewModel : ObservableObject
         _ = BackfillMissingNetValueDaysAsync(account, equity);
     }
 
+    /// <summary>
+    /// 定时刷新所有账户的权益与净值。
+    /// 独立于交易扫描：即使没启动扫描，界面上的权益也会定时更新。
+    /// </summary>
+    private async Task RefreshAllAccountEquityAsync()
+    {
+        if (_equityRefreshing)
+        {
+            // 上一轮还没跑完，避免重入堆积
+            return;
+        }
+
+        _equityRefreshing = true;
+        try
+        {
+            foreach (var account in Accounts.ToList())
+            {
+                try
+                {
+                    var equity = await _binanceService.GetAccountEquityAsync(account.ToModel());
+                    UpdateAccountEquity(account.Id, equity);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    AppendExternalLog("WARN", account.AccountName, $"定时刷新权益失败：{ex.Message}", DateTime.Now);
+                }
+            }
+        }
+        finally
+        {
+            _equityRefreshing = false;
+        }
+    }
+
+    /// <summary>手动刷新单个账户的权益</summary>
+    private async Task RefreshAccountEquityAsync(AccountViewModel account)
+    {
+        try
+        {
+            var equity = await _binanceService.GetAccountEquityAsync(account.ToModel());
+            UpdateAccountEquity(account.Id, equity);
+            AppendExternalLog("INFO", account.AccountName, $"权益已刷新：{equity:F2} USDT", DateTime.Now);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            AppendExternalLog("WARN", account.AccountName, $"刷新权益失败：{ex.Message}", DateTime.Now);
+        }
+    }
+
+    /// <summary>应用权益刷新间隔并启动定时器</summary>
+    private void ApplyEquityTimerInterval()
+    {
+        var seconds = Math.Max(5, (int)ParseDecimal(EquityRefreshIntervalSeconds, 30m));
+        _equityTimer.Interval = TimeSpan.FromSeconds(seconds);
+
+        if (!_equityTimer.IsEnabled)
+        {
+            _equityTimer.Start();
+        }
+    }
+
     private async Task RecordNetValueAsync(AccountViewModel account, decimal equity)
     {
         try
@@ -636,7 +722,8 @@ public class MainViewModel : ObservableObject
             TakeProfitMultiplier,
             ScanIntervalSeconds,
             FeishuWebhooks,
-            ManualSymbolsInput);
+            ManualSymbolsInput,
+            EquityRefreshIntervalSeconds);
         var window = new StrategySettingsWindow(dialogViewModel);
         var result = window.ShowDialog();
         if (result != true)
@@ -649,6 +736,7 @@ public class MainViewModel : ObservableObject
         ScanIntervalSeconds = dialogViewModel.ScanIntervalSeconds;
         FeishuWebhooks = dialogViewModel.FeishuWebhooks;
         ManualSymbolsInput = dialogViewModel.ManualSymbolsInput;
+        EquityRefreshIntervalSeconds = dialogViewModel.EquityRefreshIntervalSeconds;
 
         await SaveConfigAsync();
         AppendExternalLog("INFO", "SYSTEM", "策略配置已更新。", DateTime.Now);
@@ -658,6 +746,8 @@ public class MainViewModel : ObservableObject
             _scanTimer.Interval = TimeSpan.FromSeconds(GetScanInterval());
             AppendExternalLog("INFO", "SYSTEM", $"扫描间隔已更新为 {_scanTimer.Interval.TotalSeconds} 秒。", DateTime.Now);
         }
+
+        AppendExternalLog("INFO", "SYSTEM", $"权益刷新间隔已更新为 {_equityTimer.Interval.TotalSeconds} 秒。", DateTime.Now);
     }
 
     private void AddAccount()
@@ -694,6 +784,7 @@ public class MainViewModel : ObservableObject
         TriggerDropPercent = config.Strategy.TriggerDropPercent.ToString("0.##", CultureInfo.InvariantCulture);
         TakeProfitMultiplier = config.Strategy.TakeProfitMultiplier.ToString("0.####", CultureInfo.InvariantCulture);
         ScanIntervalSeconds = config.Strategy.ScanIntervalSeconds.ToString(CultureInfo.InvariantCulture);
+        EquityRefreshIntervalSeconds = config.Strategy.EquityRefreshIntervalSeconds.ToString(CultureInfo.InvariantCulture);
         FeishuWebhooks = string.Join(Environment.NewLine, config.Notification.FeishuWebhooks);
     }
 
@@ -853,7 +944,8 @@ public class MainViewModel : ObservableObject
             {
                 TriggerDropPercent = ParseDecimal(TriggerDropPercent, 3m),
                 TakeProfitMultiplier = ParseDecimal(TakeProfitMultiplier, 1.03m),
-                ScanIntervalSeconds = (int)ParseDecimal(ScanIntervalSeconds, 60m)
+                ScanIntervalSeconds = (int)ParseDecimal(ScanIntervalSeconds, 60m),
+                EquityRefreshIntervalSeconds = (int)ParseDecimal(EquityRefreshIntervalSeconds, 30m)
             },
             Notification = new NotificationConfig
             {
@@ -876,6 +968,7 @@ public class MainViewModel : ObservableObject
         foreach (var account in accountViewModels)
         {
             account.ShowNetValueCommand = new RelayCommand(async _ => await ShowNetValueForAccountAsync(account));
+            account.RefreshEquityCommand = new RelayCommand(async _ => await RefreshAccountEquityAsync(account));
             Accounts.Add(account);
         }
 

@@ -177,14 +177,43 @@ public class NetValueWindowViewModel : ObservableObject
             .ToList();
 
         CurvePoints.Clear();
-        foreach (var snapshot in snapshots)
+        foreach (var record in _history.Records.OrderBy(item => item.Date))
         {
-            CurvePoints.Add(new NetValuePoint
+            var intraday = record.IntradayPoints?
+                .OrderBy(item => item.Hour)
+                .ToList() ?? new List<IntradayNetValuePoint>();
+
+            if (intraday.Count > 0)
             {
-                Date = snapshot.Date,
-                NetValue = snapshot.NetValue,
-                Equity = snapshot.Equity
-            });
+                // 有分时数据：展开成小时级曲线点
+                foreach (var point in intraday)
+                {
+                    var timestamp = record.Date.ToDateTime(TimeOnly.MinValue).AddHours(point.Hour);
+                    CurvePoints.Add(new NetValuePoint
+                    {
+                        Date = record.Date,
+                        Timestamp = timestamp,
+                        NetValue = point.NetValue,
+                        Equity = point.Equity,
+                        IsIntraday = true,
+                        Label = $"{record.Date:MM-dd} {point.Hour:00}时"
+                    });
+                }
+            }
+            else
+            {
+                // 旧数据没有分时点，退化为每日收盘一个点
+                var timestamp = record.Date.ToDateTime(TimeOnly.MinValue).AddHours(23);
+                CurvePoints.Add(new NetValuePoint
+                {
+                    Date = record.Date,
+                    Timestamp = timestamp,
+                    NetValue = record.NetValue,
+                    Equity = record.Equity,
+                    IsIntraday = false,
+                    Label = record.Date.ToString("MM-dd", CultureInfo.InvariantCulture)
+                });
+            }
         }
 
         BuildCalendar(snapshots);
