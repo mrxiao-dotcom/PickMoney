@@ -16,7 +16,7 @@ public class StrategySettingsViewModel : ObservableObject
         string scanIntervalSeconds,
         string feishuWebhooks,
         string manualSymbolsInput,
-        string equityRefreshIntervalSeconds = "30")
+        string equityRefreshIntervalSeconds = "300")
     {
         _triggerDropPercent = triggerDropPercent;
         _takeProfitMultiplier = takeProfitMultiplier;

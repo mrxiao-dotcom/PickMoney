@@ -10,5 +10,5 @@ public class StrategyConfig
     /// 账户权益刷新间隔（秒）。
     /// 独立于扫描间隔，用于定时刷新账户列表里的权益/净值，避免与交易扫描耦合。
     /// </summary>
-    public int EquityRefreshIntervalSeconds { get; set; } = 30;
+    public int EquityRefreshIntervalSeconds { get; set; } = 300;
 }

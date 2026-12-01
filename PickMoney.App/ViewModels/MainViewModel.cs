@@ -22,7 +22,7 @@ public class MainViewModel : ObservableObject
     private string _triggerDropPercent = "3";
     private string _takeProfitMultiplier = "1.03";
     private string _scanIntervalSeconds = "60";
-    private string _equityRefreshIntervalSeconds = "30";
+    private string _equityRefreshIntervalSeconds = "300";
     private string _feishuWebhooks = string.Empty;
     private string _manualSymbolsInput = string.Empty;
     private string _logText = string.Empty;
@@ -573,7 +573,7 @@ public class MainViewModel : ObservableObject
     /// <summary>应用权益刷新间隔并启动定时器</summary>
     private void ApplyEquityTimerInterval()
     {
-        var seconds = Math.Max(5, (int)ParseDecimal(EquityRefreshIntervalSeconds, 30m));
+        var seconds = Math.Max(30, (int)ParseDecimal(EquityRefreshIntervalSeconds, 300m));
         _equityTimer.Interval = TimeSpan.FromSeconds(seconds);
 
         if (!_equityTimer.IsEnabled)
@@ -945,7 +945,7 @@ public class MainViewModel : ObservableObject
                 TriggerDropPercent = ParseDecimal(TriggerDropPercent, 3m),
                 TakeProfitMultiplier = ParseDecimal(TakeProfitMultiplier, 1.03m),
                 ScanIntervalSeconds = (int)ParseDecimal(ScanIntervalSeconds, 60m),
-                EquityRefreshIntervalSeconds = (int)ParseDecimal(EquityRefreshIntervalSeconds, 30m)
+                EquityRefreshIntervalSeconds = (int)ParseDecimal(EquityRefreshIntervalSeconds, 300m)
             },
             Notification = new NotificationConfig
             {

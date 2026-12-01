@@ -74,7 +74,8 @@ public class ConfigService
             {
                 TriggerDropPercent = 3m,
                 TakeProfitMultiplier = 1.03m,
-                ScanIntervalSeconds = 60
+                ScanIntervalSeconds = 60,
+                EquityRefreshIntervalSeconds = 300
             },
             Notification = new NotificationConfig
             {
@@ -128,6 +129,13 @@ public class ConfigService
         config.Notification ??= new NotificationConfig();
         config.Notification.FeishuWebhooks ??= new List<string>();
         config.Notification.State ??= new NotificationState();
+
+        // 权益刷新间隔：旧版本默认 30 秒偏频繁，统一迁移为 5 分钟
+        if (config.Strategy.EquityRefreshIntervalSeconds <= 0
+            || config.Strategy.EquityRefreshIntervalSeconds == 30)
+        {
+            config.Strategy.EquityRefreshIntervalSeconds = 300;
+        }
 
         if (config.Accounts.Count == 0)
         {

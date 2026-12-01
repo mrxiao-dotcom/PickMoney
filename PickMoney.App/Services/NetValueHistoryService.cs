@@ -74,14 +74,15 @@ public sealed class NetValueHistoryService
             existing.NetValue = netValue;
             existing.RecordedAt = now;
 
-            // 记录当天的分时快照（按小时分桶，同一小时覆盖）
+            // 记录当天的分时快照（按分钟分桶，同一分钟覆盖）
             existing.IntradayPoints ??= new List<IntradayNetValuePoint>();
-            var hourPoint = existing.IntradayPoints.FirstOrDefault(item => item.Hour == now.Hour);
-            if (hourPoint is null)
+            var slot = existing.IntradayPoints.FirstOrDefault(item => item.Hour == now.Hour && item.Minute == now.Minute);
+            if (slot is null)
             {
                 existing.IntradayPoints.Add(new IntradayNetValuePoint
                 {
                     Hour = now.Hour,
+                    Minute = now.Minute,
                     Equity = equity,
                     NetValue = netValue,
                     RecordedAt = now
@@ -89,12 +90,15 @@ public sealed class NetValueHistoryService
             }
             else
             {
-                hourPoint.Equity = equity;
-                hourPoint.NetValue = netValue;
-                hourPoint.RecordedAt = now;
+                slot.Equity = equity;
+                slot.NetValue = netValue;
+                slot.RecordedAt = now;
             }
 
-            existing.IntradayPoints = existing.IntradayPoints.OrderBy(item => item.Hour).ToList();
+            existing.IntradayPoints = existing.IntradayPoints
+                .OrderBy(item => item.Hour)
+                .ThenBy(item => item.Minute)
+                .ToList();
 
             history.AccountName = accountName;
             history.InitialCapital = initialCapital;

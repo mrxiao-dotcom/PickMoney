@@ -181,14 +181,17 @@ public class NetValueWindowViewModel : ObservableObject
         {
             var intraday = record.IntradayPoints?
                 .OrderBy(item => item.Hour)
+                .ThenBy(item => item.Minute)
                 .ToList() ?? new List<IntradayNetValuePoint>();
 
             if (intraday.Count > 0)
             {
-                // 有分时数据：展开成小时级曲线点
+                // 有分时数据：展开成分钟级曲线点
                 foreach (var point in intraday)
                 {
-                    var timestamp = record.Date.ToDateTime(TimeOnly.MinValue).AddHours(point.Hour);
+                    var timestamp = record.Date.ToDateTime(TimeOnly.MinValue)
+                        .AddHours(point.Hour)
+                        .AddMinutes(point.Minute);
                     CurvePoints.Add(new NetValuePoint
                     {
                         Date = record.Date,
@@ -196,7 +199,7 @@ public class NetValueWindowViewModel : ObservableObject
                         NetValue = point.NetValue,
                         Equity = point.Equity,
                         IsIntraday = true,
-                        Label = $"{record.Date:MM-dd} {point.Hour:00}时"
+                        Label = $"{record.Date:MM-dd} {point.Hour:00}:{point.Minute:00}"
                     });
                 }
             }
