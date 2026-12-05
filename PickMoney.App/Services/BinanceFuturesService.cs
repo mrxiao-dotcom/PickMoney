@@ -120,38 +120,61 @@ public sealed class BinanceFuturesService : IBinanceFuturesService, IDisposable
             }
         }
 
+        // 带上 symbol 参数，只返回该 symbol 的档位（不带参数会返回全部 symbol，响应体很大）
         var payload = await SendSignedAsync(
             account,
             HttpMethod.Get,
             "/fapi/v1/leverageBracket",
-            new Dictionary<string, string>(),
+            new Dictionary<string, string>
+            {
+                ["symbol"] = symbol
+            },
             cancellationToken);
 
-        var brackets = JsonSerializer.Deserialize<List<LeverageBracketDto>>(payload, JsonOptions) ?? new List<LeverageBracketDto>();
+        // 带 symbol 参数时币安返回的是对象数组；不带参数时返回全部 symbol 的对象数组。
+        // 两种情况都用"能解析出 brackets 数组"为准做兼容处理。
+        var brackets = ParseLeverageBrackets(payload);
         var bracket = brackets.FirstOrDefault(item => item.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase));
         if (bracket is null)
         {
             return new PositionLimitInfo { Symbol = symbol };
         }
 
-        // 取第一个有效档位（币安按 notional 从小到大排列，档位 1 对应最低保证金要求）
-        var firstTier = bracket.Brackets?.FirstOrDefault(tier => tier.MaxQty > 0);
-        if (firstTier is null)
+        // 币安 USDⓈ-M 的 /fapi/v1/leverageBracket 档位字段是
+        // bracket / initialLeverage / notionalCap / notionalFloor / maintMarginRatio / cum，
+        // 没有 maxQty 字段（maxQty/qtyCap 是 COIN-M 合约的字段）。
+        // 档位按名义金额分层，initialLeverage 是该层允许的"最大杠杆"，
+        // 账户设置 1 倍杠杆时适用的是 initialLeverage == 1 的那一档，
+        // 其 notionalCap 就是该 symbol 的最大允许持仓名义金额。
+        var tiers = bracket.Brackets?
+            .Where(tier => tier.NotionalCap > 0)
+            .OrderBy(tier => tier.NotionalCap)
+            .ToList();
+
+        if (tiers is null || tiers.Count == 0)
         {
             return new PositionLimitInfo { Symbol = symbol };
         }
 
+        // 优先取"最大杠杆恰好为 1 倍"的档位（即 1 倍杠杆下的名义上限）
+        var activeTier = tiers.FirstOrDefault(tier => tier.InitialLeverage == 1m)
+            ?? tiers.Where(tier => tier.InitialLeverage >= 1m).OrderBy(tier => tier.NotionalCap).LastOrDefault()
+            ?? tiers[^1];
+
         var limit = new PositionLimitInfo
         {
             Symbol = symbol,
-            MaxQuantity = firstTier.MaxQty,
-            Leverage = firstTier.InitialLeverage,
-            InitialMarginPercent = firstTier.InitialMargin
+            NotionalCap = activeTier.NotionalCap,
+            Leverage = activeTier.InitialLeverage,
+            // 1 倍杠杆下初始保证金率即 100%
+            InitialMarginPercent = activeTier.InitialLeverage > 0
+                ? decimal.Round(100m / activeTier.InitialLeverage, 2, MidpointRounding.AwayFromZero)
+                : 0m
         };
 
         if (_positionLimitCache is not null)
         {
-            await _positionLimitCache.SetAsync(symbol, limit.MaxQuantity, limit.Leverage, limit.InitialMarginPercent);
+            await _positionLimitCache.SetAsync(symbol, limit.NotionalCap, limit.Leverage, limit.InitialMarginPercent);
         }
 
         return limit;
@@ -352,28 +375,44 @@ public sealed class BinanceFuturesService : IBinanceFuturesService, IDisposable
             return;
         }
 
-        var currentQuantity = 0m;
+        // 币安的 -2027 是按"名义金额"（数量 × 标记价）判定的，不是按张数。
+        // 同样 100 张，价格翻倍就可能超限，因此必须换算成名义金额比较。
+        var price = await GetPriceAsync(symbol, cancellationToken);
+        if (price <= 0)
+        {
+            return;
+        }
+
+        var currentNotional = 0m;
         try
         {
             var positions = await GetPositionsAsync(account, cancellationToken);
-            currentQuantity = positions
-                .FirstOrDefault(item => item.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase))?
-                .Quantity ?? 0m;
+            var current = positions
+                .FirstOrDefault(item => item.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase));
+            if (current is not null)
+            {
+                // 优先用持仓自身的标记价，没有则用最新价
+                var markPrice = current.MarkPrice > 0 ? current.MarkPrice : price;
+                currentNotional = current.Quantity * markPrice;
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // 持仓查询失败时按"无持仓"估算，仅作保守提示
         }
 
-        var totalQuantity = currentQuantity + orderQuantity;
-        if (totalQuantity <= limit.MaxQuantity)
+        var orderNotional = orderQuantity * price;
+        var totalNotional = currentNotional + orderNotional;
+
+        if (totalNotional <= limit.NotionalCap)
         {
             return;
         }
 
+        var maxQuantity = limit.GetMaxQuantity(price);
         throw new PositionLimitExceededException(
-            $"账户 {account.AccountName} {symbol} 持仓将达 {totalQuantity:0.####} 张，超过币安最大允许持仓 {limit.MaxQuantity:0.####} 张" +
-            $"（杠杆 {limit.Leverage:0.##} 倍档位）。请减少单币金额或先平掉部分持仓。");
+            $"账户 {account.AccountName} {symbol} 持仓名义金额将达 {totalNotional:F2} USDT，超过币安最大允许 {limit.NotionalCap:F2} USDT" +
+            $"（杠杆 {limit.Leverage:0.##} 倍档位，约 {maxQuantity:0.####} 张）。请减少单币金额或先平掉部分持仓。");
     }
 
     /// <summary>
@@ -495,10 +534,46 @@ public sealed class BinanceFuturesService : IBinanceFuturesService, IDisposable
         return (response.IsSuccessStatusCode, content);
     }
 
+    /// <summary>
+    /// 解析 /fapi/v1/leverageBracket 的响应。
+    /// 兼容数组形式 [{"symbol":..,"brackets":[..]}] 与单个对象形式 {"symbol":..,"brackets":[..]}。
+    /// </summary>
+    private static List<LeverageBracketDto> ParseLeverageBrackets(string payload)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(payload);
+            if (document.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                return JsonSerializer.Deserialize<List<LeverageBracketDto>>(payload, JsonOptions)
+                    ?? new List<LeverageBracketDto>();
+            }
+
+            if (document.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                var single = JsonSerializer.Deserialize<LeverageBracketDto>(payload, JsonOptions);
+                return single is null
+                    ? new List<LeverageBracketDto>()
+                    : new List<LeverageBracketDto> { single };
+            }
+
+            return new List<LeverageBracketDto>();
+        }
+        catch
+        {
+            return new List<LeverageBracketDto>();
+        }
+    }
+
     private static Exception BuildRequestFailureException(AccountConfig account, string content)
     {
+        // 币安返回的 code 是数字（{"code":-2027,...}），不是字符串。
+        // 之前用 "-2027"（带引号）匹配，永远匹配不上真实响应，
+        // 导致 -2027 / -2019 无法被识别成对应异常类型。
+        var code = ExtractErrorCode(content);
+
         // -2019 Margin is insufficient. 需要单独识别，便于上层按"余额不足"降级处理
-        if (content.Contains("\"-2019\"", StringComparison.Ordinal))
+        if (code == -2019)
         {
             return new InsufficientMarginException(
                 $"账户 {account.AccountName} 保证金不足（-2019）：{content}");
@@ -506,12 +581,45 @@ public sealed class BinanceFuturesService : IBinanceFuturesService, IDisposable
 
         // -2027 Exceeded the maximum allowable position at current leverage.
         // 币安按杠杆档位设置的单品种持仓上限，重试无意义。
-        if (content.Contains("\"-2027\"", StringComparison.Ordinal))
+        if (code == -2027)
         {
             return new PositionLimitExceededException(
                 $"账户 {account.AccountName} 持仓超过币安最大允许持仓（-2027）：{content}");
         }
+
         return new InvalidOperationException($"Binance 实盘请求失败：{content}");
+    }
+
+    /// <summary>
+    /// 从币安错误响应中解析 code 字段。
+    /// 兼容 {"code":-2027} 与 {"code":"-2027"} 两种写法。
+    /// </summary>
+    private static int? ExtractErrorCode(string content)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(content);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (!document.RootElement.TryGetProperty("code", out var codeElement))
+            {
+                return null;
+            }
+
+            return codeElement.ValueKind switch
+            {
+                JsonValueKind.Number => codeElement.TryGetInt32(out var number) ? number : null,
+                JsonValueKind.String => int.TryParse(codeElement.GetString(), out var text) ? text : null,
+                _ => null
+            };
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -551,8 +659,13 @@ public sealed class BinanceFuturesService : IBinanceFuturesService, IDisposable
 
     private static bool IsCoolingOffResponse(string content)
     {
-        return content.Contains($"\"{CoolingOffErrorCode}\"", StringComparison.Ordinal)
-            || content.Contains("Cooling-off Period", StringComparison.OrdinalIgnoreCase);
+        // 同样需要按数字解析 code，币安返回 {"code":-4192,...}
+        if (ExtractErrorCode(content) == CoolingOffErrorCode)
+        {
+            return true;
+        }
+
+        return content.Contains("Cooling-off Period", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string Sign(string payload, string secretKey)
@@ -599,10 +712,21 @@ public sealed class BinanceFuturesService : IBinanceFuturesService, IDisposable
     {
         public decimal Bracket { get; set; }
         public decimal InitialLeverage { get; set; }
-        public decimal InitialMargin { get; set; }
-        public decimal MaxQty { get; set; }
+
+        /// <summary>
+        /// 名义金额上限（USDT）。币安 USDⓈ-M 的档位用 notionalCap 而非 maxQty。
+        /// </summary>
         public decimal NotionalCap { get; set; }
         public decimal NotionalFloor { get; set; }
+
+        /// <summary>维持保证金率</summary>
+        public decimal MaintMarginRatio { get; set; }
+
+        /// <summary>
+        /// 初始保证金率。币安 USDⓈ-M 档位里没有这个字段，
+        /// 按 1 倍杠杆时初始保证金率 = 100% 推算。
+        /// </summary>
+        public decimal InitialMargin { get; set; }
     }
 
     private sealed class FuturesAccountDto

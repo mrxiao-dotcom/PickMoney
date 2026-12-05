@@ -122,7 +122,18 @@ public class TradingOrchestrator
                 continue;
             }
 
-            await _binanceService.OpenLongPositionAsync(account, candidate.Symbol, unitAmount, cancellationToken);
+            try
+            {
+                await _binanceService.OpenLongPositionAsync(account, candidate.Symbol, unitAmount, cancellationToken);
+            }
+            catch (PositionLimitExceededException ex)
+            {
+                // 超过币安单品种持仓上限：跳过该品种，尝试下一个候选。
+                // 不抛出，避免连累本账户的止盈处理。
+                Log("WARN", account.AccountName, $"跳过 {candidate.Symbol}：{ex.Message}");
+                continue;
+            }
+
             var message = $"账户 {account.AccountName} 买入 {candidate.Symbol}，金额 {unitAmount} USDT，触发跌幅 {candidate.DropPercent}% 。";
             await _tradeLogService.WriteAsync(account.AccountName, message);
             Log("TRADE", account.AccountName, message);
@@ -171,7 +182,17 @@ public class TradingOrchestrator
                 continue;
             }
 
-            await _binanceService.ClosePositionAsync(account, position.Symbol, cancellationToken);
+            // 单个持仓平仓失败不影响其他持仓的止盈
+            try
+            {
+                await _binanceService.ClosePositionAsync(account, position.Symbol, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Log("ERROR", account.AccountName, $"止盈平仓 {position.Symbol} 失败：{ex.Message}");
+                continue;
+            }
+
             var message = $"账户 {account.AccountName} 止盈平仓 {position.Symbol}，开仓均价 {position.EntryPrice}，现价 {position.MarkPrice}，" +
                           $"涨幅 {config.Strategy.TakeProfitMultiplier} 倍（浮盈 {position.UnrealizedPnl:F2} USDT，收益率 {position.PnlPercent:F2}%），" +
                           $"当前市值 {position.MarketValue}，目标市值 {targetValue}。";

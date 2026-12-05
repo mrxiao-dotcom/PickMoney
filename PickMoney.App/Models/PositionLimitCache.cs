@@ -24,8 +24,12 @@ public class PositionLimitEntry
 {
     public string Symbol { get; set; } = string.Empty;
 
-    /// <summary>最大允许持仓数量（张）</summary>
-    public decimal MaxQuantity { get; set; }
+    /// <summary>
+    /// 最大允许的名义金额（USDT）。
+    /// 币安 USDⓈ-M 的档位上限是名义金额（notionalCap），换算成张数需要除以价格，
+    /// 而价格会变，所以缓存名义金额而不是张数。
+    /// </summary>
+    public decimal NotionalCap { get; set; }
 
     /// <summary>该上限对应的杠杆倍数</summary>
     public decimal Leverage { get; set; }

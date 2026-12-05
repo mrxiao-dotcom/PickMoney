@@ -34,7 +34,7 @@ public sealed class PositionLimitCacheService
     }
 
     /// <summary>
-    /// 读取缓存的持仓上限。缓存不存在或已过期时返回 null。
+    /// 读取缓存的持仓上限。缓存不存在时返回 null。
     /// </summary>
     public PositionLimitInfo? TryGet(string symbol)
     {
@@ -46,7 +46,7 @@ public sealed class PositionLimitCacheService
         return new PositionLimitInfo
         {
             Symbol = entry.Symbol,
-            MaxQuantity = entry.MaxQuantity,
+            NotionalCap = entry.NotionalCap,
             Leverage = entry.Leverage,
             InitialMarginPercent = entry.InitialMarginPercent
         };
@@ -55,9 +55,9 @@ public sealed class PositionLimitCacheService
     /// <summary>
     /// 写入缓存条目并持久化到本地文件。
     /// </summary>
-    public async Task SetAsync(string symbol, decimal maxQuantity, decimal leverage, decimal initialMarginPercent)
+    public async Task SetAsync(string symbol, decimal notionalCap, decimal leverage, decimal initialMarginPercent)
     {
-        if (maxQuantity <= 0)
+        if (notionalCap <= 0)
         {
             return;
         }
@@ -65,7 +65,7 @@ public sealed class PositionLimitCacheService
         var entry = new PositionLimitEntry
         {
             Symbol = symbol,
-            MaxQuantity = maxQuantity,
+            NotionalCap = notionalCap,
             Leverage = leverage,
             InitialMarginPercent = initialMarginPercent,
             CachedAt = DateTime.Now
@@ -127,7 +127,8 @@ public sealed class PositionLimitCacheService
 
             foreach (var entry in cache.Entries)
             {
-                if (!string.IsNullOrWhiteSpace(entry.Symbol) && entry.MaxQuantity > 0)
+                // 兼容旧格式：旧版本缓存的是换算后的张数（MaxQuantity），无法还原名义上限
+                if (!string.IsNullOrWhiteSpace(entry.Symbol) && entry.NotionalCap > 0)
                 {
                     _entries[entry.Symbol] = entry;
                 }
