@@ -258,13 +258,100 @@ public sealed class BinanceFuturesService : IBinanceFuturesService, IDisposable
         }
         catch (PositionLimitExceededException)
         {
-            // 实际撞到 -2027 说明缓存的持仓上限已失效，作废该 symbol 的缓存，下次重新拉取
+            // 实际撞到 -2027 说明上限判断有偏差，作废该 symbol 的缓存，下次重新拉取
             if (_positionLimitCache is not null)
             {
                 await _positionLimitCache.InvalidateAsync(symbol);
             }
 
-            throw;
+            // 自动降量重试：按币安给出的上限裁剪数量后重试一次
+            var reduced = await TryReduceQuantityToFitLimitAsync(account, symbol, quantity, cancellationToken);
+            if (reduced is null)
+            {
+                throw;
+            }
+
+            await SendSignedAsync(
+                account,
+                HttpMethod.Post,
+                "/fapi/v1/order",
+                new Dictionary<string, string>
+                {
+                    ["symbol"] = symbol,
+                    ["side"] = "BUY",
+                    ["type"] = "MARKET",
+                    ["quantity"] = reduced.Value.ToString(CultureInfo.InvariantCulture),
+                    ["positionSide"] = "BOTH"
+                },
+                cancellationToken);
+
+            throw new PositionLimitExceededException(
+                $"账户 {account.AccountName} {symbol} 已按币安持仓上限自动缩减下单数量至 {reduced.Value:0.####} 张（原 {quantity:0.####} 张）。");
+        }
+    }
+
+    /// <summary>
+    /// 撞到 -2027 后，按币安给出的最大持仓上限裁剪下单数量。
+    /// 裁剪后仍需考虑账户已有持仓，超出部分不可下单。
+    /// 裁剪结果无效（<=0 或与原数量相同）时返回 null，交给上层报错。
+    /// </summary>
+    private async Task<decimal?> TryReduceQuantityToFitLimitAsync(
+        AccountConfig account,
+        string symbol,
+        decimal originalQuantity,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var notionalCap = await GetMaxNotionalValueAsync(account, symbol, cancellationToken);
+            if (notionalCap <= 0)
+            {
+                return null;
+            }
+
+            var price = await GetPriceAsync(symbol, cancellationToken);
+            if (price <= 0)
+            {
+                return null;
+            }
+
+            // 扣除已有持仓占用的名义金额
+            var currentNotional = 0m;
+            try
+            {
+                var positions = await GetPositionsAsync(account, cancellationToken);
+                var current = positions
+                    .FirstOrDefault(item => item.Symbol.Equals(symbol, StringComparison.OrdinalIgnoreCase));
+                if (current is not null)
+                {
+                    var markPrice = current.MarkPrice > 0 ? current.MarkPrice : price;
+                    currentNotional = current.Quantity * markPrice;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // 查不到持仓时保守处理：按无持仓计算
+            }
+
+            var availableNotional = notionalCap - currentNotional;
+            if (availableNotional <= 0)
+            {
+                return null;
+            }
+
+            var allowedQuantity = decimal.Round(availableNotional / price, 8, MidpointRounding.AwayFromZero);
+            var normalized = await NormalizeOrderQuantityAsync(symbol, allowedQuantity, cancellationToken);
+
+            if (normalized <= 0 || normalized >= originalQuantity)
+            {
+                return null;
+            }
+
+            return normalized;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
         }
     }
 
@@ -359,20 +446,30 @@ public sealed class BinanceFuturesService : IBinanceFuturesService, IDisposable
     /// </summary>
     private async Task EnsureWithinPositionLimitAsync(AccountConfig account, string symbol, decimal orderQuantity, CancellationToken cancellationToken)
     {
-        PositionLimitInfo limit;
-        try
-        {
-            limit = await GetPositionLimitAsync(account, symbol, cancellationToken);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            // 查询失败不阻断下单，交由币安最终判定
-            return;
-        }
+        // 优先使用币安自己算出的上限（POST /fapi/v1/leverage 响应里的 maxNotionalValue），
+        // 这是币安按当前杠杆档位算出的权威值，不用自己解析 leverageBracket。
+        var notionalCap = await GetMaxNotionalValueAsync(account, symbol, cancellationToken);
 
-        if (!limit.HasLimit)
+        if (notionalCap <= 0)
         {
-            return;
+            // 拿不到上限时退回到 leverageBracket 解析
+            PositionLimitInfo limit;
+            try
+            {
+                limit = await GetPositionLimitAsync(account, symbol, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // 查询失败不阻断下单，交由币安最终判定
+                return;
+            }
+
+            if (!limit.HasLimit)
+            {
+                return;
+            }
+
+            notionalCap = limit.NotionalCap;
         }
 
         // 币安的 -2027 是按"名义金额"（数量 × 标记价）判定的，不是按张数。
@@ -404,15 +501,15 @@ public sealed class BinanceFuturesService : IBinanceFuturesService, IDisposable
         var orderNotional = orderQuantity * price;
         var totalNotional = currentNotional + orderNotional;
 
-        if (totalNotional <= limit.NotionalCap)
+        if (totalNotional <= notionalCap)
         {
             return;
         }
 
-        var maxQuantity = limit.GetMaxQuantity(price);
+        var maxQuantity = decimal.Round(notionalCap / price, 4, MidpointRounding.AwayFromZero);
         throw new PositionLimitExceededException(
-            $"账户 {account.AccountName} {symbol} 持仓名义金额将达 {totalNotional:F2} USDT，超过币安最大允许 {limit.NotionalCap:F2} USDT" +
-            $"（杠杆 {limit.Leverage:0.##} 倍档位，约 {maxQuantity:0.####} 张）。请减少单币金额或先平掉部分持仓。");
+            $"账户 {account.AccountName} {symbol} 持仓名义金额将达 {totalNotional:F2} USDT，超过币安最大允许 {notionalCap:F2} USDT" +
+            $"（当前 1 倍杠杆，约 {maxQuantity:0.####} 张）。请减少单币金额或先平掉部分持仓。");
     }
 
     /// <summary>
@@ -463,6 +560,36 @@ public sealed class BinanceFuturesService : IBinanceFuturesService, IDisposable
                 ["leverage"] = "1"
             },
             cancellationToken);
+    }
+
+    /// <summary>
+    /// 获取币安自己算出的「当前杠杆下最大允许持仓名义金额」。
+    /// POST /fapi/v1/leverage 的响应里直接带 maxNotionalValue，
+    /// 这是币安按当前杠杆档位算出的权威上限，比自己解析 leverageBracket 更可靠。
+    /// </summary>
+    private async Task<decimal> GetMaxNotionalValueAsync(AccountConfig account, string symbol, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var payload = await SendSignedAsync(
+                account,
+                HttpMethod.Post,
+                "/fapi/v1/leverage",
+                new Dictionary<string, string>
+                {
+                    ["symbol"] = symbol,
+                    ["leverage"] = "1"
+                },
+                cancellationToken);
+
+            var dto = JsonSerializer.Deserialize<LeverageChangeDto>(payload, JsonOptions);
+            return dto?.MaxNotionalValue ?? 0m;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // 查询失败不阻断下单，交由币安最终判定
+            return 0m;
+        }
     }
 
     private async Task<string> SendSignedAsync(
@@ -700,6 +827,14 @@ public sealed class BinanceFuturesService : IBinanceFuturesService, IDisposable
         public decimal EntryPrice { get; set; }
         public decimal MarkPrice { get; set; }
         public decimal UnRealizedProfit { get; set; }
+    }
+
+    private sealed class LeverageChangeDto
+    {
+        /// <summary>
+        /// 币安按当前杠杆算出的最大允许持仓名义金额（USDT）。
+        /// </summary>
+        public decimal MaxNotionalValue { get; set; }
     }
 
     private sealed class LeverageBracketDto
