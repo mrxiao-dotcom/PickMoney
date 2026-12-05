@@ -1,0 +1,23 @@
+fix: 跌幅榜只在扫描时刷新，导致暴跌币种不显示
+
+现象：币安上 BULLA 已跌超 90%，但「本轮跌幅前10」里没有它。
+
+排查结论：数据层与计算逻辑都正确。实测程序按现有逻辑算出的榜首就是
+BULLAUSDT（92.82%），与币安官方 priceChangePercent 逐个比对，
+772 个品种最大差异仅 0.01%，计算无误。
+
+真正原因：跌幅榜只在 ExecuteScanAsync 里刷新，也就是「启动扫描」之后
+才会每轮更新。不点「启动扫描」时，面板永远停留在程序启动那一刻的快照，
+之后币价的暴跌完全不会反映出来。
+
+修复：
+- 新增独立的 _tickerTimer，与扫描解耦，默认 60 秒刷新一次，
+  不启动扫描时榜单也会自动更新
+- 刷新加防重入（_tickerRefreshing），避免慢请求时定时器堆积
+- 刷新异常只记日志，不打断主流程
+- 刷新间隔可在「策略设置」里配置（最小 15 秒），旧配置自动补默认值
+
+顺带修复：
+- AppendExternalLog / 榜单刷新 / 权益更新 三处硬依赖 Application.Current，
+  在无 Application 实例时直接抛 NullReferenceException。
+  改为取 Application.Current?.Dispatcher，为空时在当前线程直接执行。

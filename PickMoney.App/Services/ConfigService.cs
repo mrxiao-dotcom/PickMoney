@@ -75,7 +75,8 @@ public class ConfigService
                 TriggerDropPercent = 3m,
                 TakeProfitMultiplier = 1.03m,
                 ScanIntervalSeconds = 60,
-                EquityRefreshIntervalSeconds = 300
+                EquityRefreshIntervalSeconds = 300,
+                TickerRefreshIntervalSeconds = 60
             },
             Notification = new NotificationConfig
             {
@@ -135,6 +136,12 @@ public class ConfigService
             || config.Strategy.EquityRefreshIntervalSeconds == 30)
         {
             config.Strategy.EquityRefreshIntervalSeconds = 300;
+        }
+
+        // 榜单刷新间隔：缺失或非法时用默认 60 秒
+        if (config.Strategy.TickerRefreshIntervalSeconds <= 0)
+        {
+            config.Strategy.TickerRefreshIntervalSeconds = 60;
         }
 
         if (config.Accounts.Count == 0)

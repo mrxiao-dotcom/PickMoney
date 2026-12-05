@@ -17,12 +17,14 @@ public class MainViewModel : ObservableObject
     private readonly NetValueHistoryService _netValueHistoryService;
     private readonly DispatcherTimer _scanTimer;
     private readonly DispatcherTimer _equityTimer;
+    private readonly DispatcherTimer _tickerTimer;
     private readonly StringBuilder _logTextBuilder = new();
     private AppConfig _currentConfig = new();
     private string _triggerDropPercent = "3";
     private string _takeProfitMultiplier = "1.03";
     private string _scanIntervalSeconds = "60";
     private string _equityRefreshIntervalSeconds = "300";
+    private string _tickerRefreshIntervalSeconds = "60";
     private string _feishuWebhooks = string.Empty;
     private string _manualSymbolsInput = string.Empty;
     private string _logText = string.Empty;
@@ -35,6 +37,7 @@ public class MainViewModel : ObservableObject
     private bool _isRunning;
     private bool _isImportingManualSymbols;
     private bool _equityRefreshing;
+    private bool _tickerRefreshing;
     private AccountViewModel? _selectedAccount;
     private PositionViewModel? _selectedPosition;
     private CancellationTokenSource? _scanCancellation;
@@ -71,6 +74,12 @@ public class MainViewModel : ObservableObject
         // 账户权益独立定时刷新：不依赖扫描是否启动，保证界面上的权益/净值始终是最新的
         _equityTimer = new DispatcherTimer();
         _equityTimer.Tick += async (_, _) => await RefreshAllAccountEquityAsync();
+
+        // 跌幅榜独立定时刷新：不依赖扫描是否启动。
+        // 之前只在扫描时刷新，未启动扫描时面板会一直停留在程序启动那一刻的快照，
+        // 导致暴跌的币种（如 BULLA 跌 90%+）完全不出现在榜单里。
+        _tickerTimer = new DispatcherTimer();
+        _tickerTimer.Tick += async (_, _) => await RefreshTopDropTickersSafeAsync();
     }
 
     public ObservableCollection<AccountViewModel> Accounts { get; }
@@ -142,6 +151,20 @@ public class MainViewModel : ObservableObject
         }
     }
 
+    /// <summary>跌幅榜刷新间隔（秒）</summary>
+    public string TickerRefreshIntervalSeconds
+    {
+        get => _tickerRefreshIntervalSeconds;
+        set
+        {
+            if (SetProperty(ref _tickerRefreshIntervalSeconds, value))
+            {
+                OnPropertyChanged(nameof(StrategySummary));
+                ApplyTickerTimerInterval();
+            }
+        }
+    }
+
     public string FeishuWebhooks
     {
         get => _feishuWebhooks;
@@ -167,7 +190,7 @@ public class MainViewModel : ObservableObject
         }
     }
 
-    public string StrategySummary => $"触发跌幅 {TriggerDropPercent}% · 目标涨幅倍数 {TakeProfitMultiplier} 倍 · 扫描间隔 {ScanIntervalSeconds} 秒 · 权益刷新 {EquityRefreshIntervalSeconds} 秒";
+    public string StrategySummary => $"触发跌幅 {TriggerDropPercent}% · 目标涨幅倍数 {TakeProfitMultiplier} 倍 · 扫描间隔 {ScanIntervalSeconds} 秒 · 权益刷新 {EquityRefreshIntervalSeconds} 秒 · 榜单刷新 {TickerRefreshIntervalSeconds} 秒";
 
     public string WebhookSummary
     {
@@ -295,31 +318,44 @@ public class MainViewModel : ObservableObject
         // 启动权益定时刷新（不依赖扫描）
         ApplyEquityTimerInterval();
         await RefreshAllAccountEquityAsync();
+
+        // 启动跌幅榜定时刷新（不依赖扫描）
+        ApplyTickerTimerInterval();
     }
 
     public void AppendExternalLog(string level, string accountName, string message, DateTime? timestamp = null)
     {
-        Application.Current.Dispatcher.Invoke(() =>
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null)
         {
-            var logItem = new LogEntryViewModel
-            {
-                Timestamp = timestamp ?? DateTime.Now,
-                Level = level,
-                AccountName = accountName,
-                Message = message
-            };
+            // 无 Application 实例时（如单元测试）直接在当前线程执行
+            AddLogEntry(level, accountName, message, timestamp);
+            return;
+        }
 
-            Logs.Insert(0, logItem);
-            _logTextBuilder.Insert(0, FormatLogLine(logItem) + Environment.NewLine);
-            LogText = _logTextBuilder.ToString();
+        dispatcher.Invoke(() => AddLogEntry(level, accountName, message, timestamp));
+    }
 
-            while (Logs.Count > 300)
-            {
-                Logs.RemoveAt(Logs.Count - 1);
-            }
+    private void AddLogEntry(string level, string accountName, string message, DateTime? timestamp)
+    {
+        var logItem = new LogEntryViewModel
+        {
+            Timestamp = timestamp ?? DateTime.Now,
+            Level = level,
+            AccountName = accountName,
+            Message = message
+        };
 
-            TrimLogText();
-        });
+        Logs.Insert(0, logItem);
+        _logTextBuilder.Insert(0, FormatLogLine(logItem) + Environment.NewLine);
+        LogText = _logTextBuilder.ToString();
+
+        while (Logs.Count > 300)
+        {
+            Logs.RemoveAt(Logs.Count - 1);
+        }
+
+        TrimLogText();
     }
 
     public async Task RefreshSelectedAccountPositionsAsync()
@@ -478,19 +514,56 @@ public class MainViewModel : ObservableObject
             })
             .ToList();
 
-        Application.Current.Dispatcher.Invoke(() =>
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null)
         {
-            TopDropTickers.Clear();
-            foreach (var item in topDrops)
-            {
-                TopDropTickers.Add(item);
-            }
-        });
+            ApplyTopDropTickers(topDrops);
+        }
+        else
+        {
+            dispatcher.Invoke(() => ApplyTopDropTickers(topDrops));
+        }
 
         if (topDrops.Count > 0)
         {
             var summary = string.Join("，", topDrops.Select(item => $"{item.Symbol} {item.DropPercent:F2}%"));
             AppendExternalLog("MARKET", "SYSTEM", $"本轮跌幅前{topDrops.Count}：{summary}", DateTime.Now);
+        }
+    }
+
+    private void ApplyTopDropTickers(List<TopDropItemViewModel> topDrops)
+    {
+        TopDropTickers.Clear();
+        foreach (var item in topDrops)
+        {
+            TopDropTickers.Add(item);
+        }
+    }
+
+    /// <summary>
+    /// 跌幅榜定时刷新（独立于扫描）。
+    /// 异常时只记录日志，不打断主流程。
+    /// </summary>
+    private async Task RefreshTopDropTickersSafeAsync()
+    {
+        if (_tickerRefreshing)
+        {
+            // 上一轮还没跑完，避免重入堆积
+            return;
+        }
+
+        _tickerRefreshing = true;
+        try
+        {
+            await RefreshTopDropTickersAsync();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            AppendExternalLog("WARN", "SYSTEM", $"刷新跌幅榜失败：{ex.Message}", DateTime.Now);
+        }
+        finally
+        {
+            _tickerRefreshing = false;
         }
     }
 
@@ -512,7 +585,15 @@ public class MainViewModel : ObservableObject
             return;
         }
 
-        Application.Current.Dispatcher.Invoke(() => account.UpdateEquity(equity));
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null)
+        {
+            account.UpdateEquity(equity);
+        }
+        else
+        {
+            dispatcher.Invoke(() => account.UpdateEquity(equity));
+        }
 
         // 记录当日净值/权益快照（同一天覆盖写入）
         _ = RecordNetValueAsync(account, equity);
@@ -579,6 +660,18 @@ public class MainViewModel : ObservableObject
         if (!_equityTimer.IsEnabled)
         {
             _equityTimer.Start();
+        }
+    }
+
+    /// <summary>应用跌幅榜刷新间隔并启动定时器</summary>
+    private void ApplyTickerTimerInterval()
+    {
+        var seconds = Math.Max(15, (int)ParseDecimal(TickerRefreshIntervalSeconds, 60m));
+        _tickerTimer.Interval = TimeSpan.FromSeconds(seconds);
+
+        if (!_tickerTimer.IsEnabled)
+        {
+            _tickerTimer.Start();
         }
     }
 
@@ -723,7 +816,8 @@ public class MainViewModel : ObservableObject
             ScanIntervalSeconds,
             FeishuWebhooks,
             ManualSymbolsInput,
-            EquityRefreshIntervalSeconds);
+            EquityRefreshIntervalSeconds,
+            TickerRefreshIntervalSeconds);
         var window = new StrategySettingsWindow(dialogViewModel);
         var result = window.ShowDialog();
         if (result != true)
@@ -737,6 +831,7 @@ public class MainViewModel : ObservableObject
         FeishuWebhooks = dialogViewModel.FeishuWebhooks;
         ManualSymbolsInput = dialogViewModel.ManualSymbolsInput;
         EquityRefreshIntervalSeconds = dialogViewModel.EquityRefreshIntervalSeconds;
+        TickerRefreshIntervalSeconds = dialogViewModel.TickerRefreshIntervalSeconds;
 
         await SaveConfigAsync();
         AppendExternalLog("INFO", "SYSTEM", "策略配置已更新。", DateTime.Now);
@@ -785,6 +880,7 @@ public class MainViewModel : ObservableObject
         TakeProfitMultiplier = config.Strategy.TakeProfitMultiplier.ToString("0.####", CultureInfo.InvariantCulture);
         ScanIntervalSeconds = config.Strategy.ScanIntervalSeconds.ToString(CultureInfo.InvariantCulture);
         EquityRefreshIntervalSeconds = config.Strategy.EquityRefreshIntervalSeconds.ToString(CultureInfo.InvariantCulture);
+        TickerRefreshIntervalSeconds = config.Strategy.TickerRefreshIntervalSeconds.ToString(CultureInfo.InvariantCulture);
         FeishuWebhooks = string.Join(Environment.NewLine, config.Notification.FeishuWebhooks);
     }
 
@@ -945,7 +1041,8 @@ public class MainViewModel : ObservableObject
                 TriggerDropPercent = ParseDecimal(TriggerDropPercent, 3m),
                 TakeProfitMultiplier = ParseDecimal(TakeProfitMultiplier, 1.03m),
                 ScanIntervalSeconds = (int)ParseDecimal(ScanIntervalSeconds, 60m),
-                EquityRefreshIntervalSeconds = (int)ParseDecimal(EquityRefreshIntervalSeconds, 300m)
+                EquityRefreshIntervalSeconds = (int)ParseDecimal(EquityRefreshIntervalSeconds, 300m),
+                TickerRefreshIntervalSeconds = (int)ParseDecimal(TickerRefreshIntervalSeconds, 60m)
             },
             Notification = new NotificationConfig
             {
