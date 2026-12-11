@@ -59,14 +59,14 @@ public class MainViewModel : ObservableObject
         RemoveAccountCommand = new RelayCommand(_ => RemoveSelectedAccount(), _ => SelectedAccount is not null);
         OpenAccountSettingsCommand = new RelayCommand(_ => OpenAccountSettings());
         OpenStrategySettingsCommand = new RelayCommand(_ => OpenStrategySettings());
-        SaveConfigCommand = new RelayCommand(async _ => await SaveConfigAsync());
-        StartCommand = new RelayCommand(async _ => await StartAsync(), _ => !IsRunning);
+        SaveConfigCommand = new RelayCommand(async _ => await RunSafeAsync(SaveConfigAsync, "保存配置"));
+        StartCommand = new RelayCommand(async _ => await RunSafeAsync(StartAsync, "启动扫描"), _ => !IsRunning);
         StopCommand = new RelayCommand(_ => Stop(), _ => IsRunning);
-        RefreshPositionsCommand = new RelayCommand(async _ => await RefreshSelectedAccountPositionsAsync(), _ => SelectedAccount is not null);
-        ImportManualSymbolsCommand = new RelayCommand(async _ => await ImportManualSymbolsAsync(), _ => CanImportManualSymbols());
-        ClosePositionCommand = new RelayCommand(async _ => await CloseSelectedPositionAsync(), _ => CanClosePosition());
-        CloseAllPositionsCommand = new RelayCommand(async _ => await CloseAllPositionsAsync(), _ => CanCloseAllPositions());
-        ShowNetValueCommand = new RelayCommand(async _ => await ShowNetValueAsync(), _ => SelectedAccount is not null);
+        RefreshPositionsCommand = new RelayCommand(async _ => await RunSafeAsync(RefreshSelectedAccountPositionsAsync, "刷新持仓"), _ => SelectedAccount is not null);
+        ImportManualSymbolsCommand = new RelayCommand(async _ => await RunSafeAsync(ImportManualSymbolsAsync, "手工导入"), _ => CanImportManualSymbols());
+        ClosePositionCommand = new RelayCommand(async _ => await RunSafeAsync(CloseSelectedPositionAsync, "平仓"), _ => CanClosePosition());
+        CloseAllPositionsCommand = new RelayCommand(async _ => await RunSafeAsync(CloseAllPositionsAsync, "一键平仓"), _ => CanCloseAllPositions());
+        ShowNetValueCommand = new RelayCommand(async _ => await RunSafeAsync(ShowNetValueAsync, "打开净值"), _ => SelectedAccount is not null);
 
         _scanTimer = new DispatcherTimer();
         _scanTimer.Tick += async (_, _) => await ExecuteScanAsync();
@@ -595,7 +595,8 @@ public class MainViewModel : ObservableObject
             dispatcher.Invoke(() => account.UpdateEquity(equity));
         }
 
-        // 记录当日净值/权益快照（同一天覆盖写入）
+        // 记录当日净值/权益快照。每天只记录 3 次（每 8 小时一个时段：0-8/8-16/16-24），
+        // 同一时段内重复只覆盖不新增，避免频繁写盘。
         _ = RecordNetValueAsync(account, equity);
 
         // 补记中间遗漏的日期（应用没开的那些天）
@@ -770,10 +771,10 @@ public class MainViewModel : ObservableObject
             }
         }
 
-        if (account.HasEquity)
-        {
-            await RecordNetValueAsync(account, account.CurrentEquity);
-        }
+        // 这里不再写净值快照：
+        // 每天固定 3 次（每 8 小时）由定时刷新记录，点开弹窗只读不写，
+        // 否则用户随便点几次就把「每天 3 次」的记录节奏打乱了。
+        // 上面仅在缺失权益时才拉一次，用于展示，不落盘。
 
         var viewModel = new NetValueWindowViewModel(
             _netValueHistoryService,
@@ -789,65 +790,100 @@ public class MainViewModel : ObservableObject
 
     private async void OpenAccountSettings()
     {
-        var dialogViewModel = new AccountSettingsViewModel(Accounts.Select(account => account.ToModel()));
-        var window = new AccountSettingsWindow(dialogViewModel);
-        var result = window.ShowDialog();
-        if (result != true)
+        try
         {
-            return;
+            var dialogViewModel = new AccountSettingsViewModel(Accounts.Select(account => account.ToModel()));
+            var window = new AccountSettingsWindow(dialogViewModel);
+            var result = window.ShowDialog();
+            if (result != true)
+            {
+                return;
+            }
+
+            var selectedAccountId = SelectedAccount?.Id;
+            ApplyAccounts(dialogViewModel.BuildAccounts(), selectedAccountId);
+            await SaveConfigAsync();
+            AppendExternalLog("INFO", "SYSTEM", "账户配置已更新。", DateTime.Now);
+
+            if (IsRunning)
+            {
+                AppendExternalLog("INFO", "SYSTEM", "后续扫描将自动使用最新账户配置。", DateTime.Now);
+            }
         }
-
-        var selectedAccountId = SelectedAccount?.Id;
-        ApplyAccounts(dialogViewModel.BuildAccounts(), selectedAccountId);
-        await SaveConfigAsync();
-        AppendExternalLog("INFO", "SYSTEM", "账户配置已更新。", DateTime.Now);
-
-        if (IsRunning)
+        catch (Exception ex)
         {
-            AppendExternalLog("INFO", "SYSTEM", "后续扫描将自动使用最新账户配置。", DateTime.Now);
+            // async void 里未捕获的异常会直接杀死进程（表现为闪崩且无日志）
+            AppendExternalLog("ERROR", "SYSTEM", $"打开账户设置失败：{ex.Message}", DateTime.Now);
         }
     }
 
     private async void OpenStrategySettings()
     {
-        var dialogViewModel = new StrategySettingsViewModel(
-            TriggerDropPercent,
-            TakeProfitMultiplier,
-            ScanIntervalSeconds,
-            FeishuWebhooks,
-            ManualSymbolsInput,
-            EquityRefreshIntervalSeconds,
-            TickerRefreshIntervalSeconds);
-        var window = new StrategySettingsWindow(dialogViewModel);
-        var result = window.ShowDialog();
-        if (result != true)
+        try
         {
-            return;
+            var dialogViewModel = new StrategySettingsViewModel(
+                TriggerDropPercent,
+                TakeProfitMultiplier,
+                ScanIntervalSeconds,
+                FeishuWebhooks,
+                ManualSymbolsInput,
+                EquityRefreshIntervalSeconds,
+                TickerRefreshIntervalSeconds);
+            var window = new StrategySettingsWindow(dialogViewModel);
+            var result = window.ShowDialog();
+            if (result != true)
+            {
+                return;
+            }
+
+            TriggerDropPercent = dialogViewModel.TriggerDropPercent;
+            TakeProfitMultiplier = dialogViewModel.TakeProfitMultiplier;
+            ScanIntervalSeconds = dialogViewModel.ScanIntervalSeconds;
+            FeishuWebhooks = dialogViewModel.FeishuWebhooks;
+            ManualSymbolsInput = dialogViewModel.ManualSymbolsInput;
+            EquityRefreshIntervalSeconds = dialogViewModel.EquityRefreshIntervalSeconds;
+            TickerRefreshIntervalSeconds = dialogViewModel.TickerRefreshIntervalSeconds;
+
+            await SaveConfigAsync();
+            AppendExternalLog("INFO", "SYSTEM", "策略配置已更新。", DateTime.Now);
+
+            if (IsRunning)
+            {
+                _scanTimer.Interval = TimeSpan.FromSeconds(GetScanInterval());
+                AppendExternalLog("INFO", "SYSTEM", $"扫描间隔已更新为 {_scanTimer.Interval.TotalSeconds} 秒。", DateTime.Now);
+            }
+
+            AppendExternalLog("INFO", "SYSTEM", $"权益刷新间隔已更新为 {_equityTimer.Interval.TotalSeconds} 秒。", DateTime.Now);
         }
-
-        TriggerDropPercent = dialogViewModel.TriggerDropPercent;
-        TakeProfitMultiplier = dialogViewModel.TakeProfitMultiplier;
-        ScanIntervalSeconds = dialogViewModel.ScanIntervalSeconds;
-        FeishuWebhooks = dialogViewModel.FeishuWebhooks;
-        ManualSymbolsInput = dialogViewModel.ManualSymbolsInput;
-        EquityRefreshIntervalSeconds = dialogViewModel.EquityRefreshIntervalSeconds;
-        TickerRefreshIntervalSeconds = dialogViewModel.TickerRefreshIntervalSeconds;
-
-        await SaveConfigAsync();
-        AppendExternalLog("INFO", "SYSTEM", "策略配置已更新。", DateTime.Now);
-
-        if (IsRunning)
+        catch (Exception ex)
         {
-            _scanTimer.Interval = TimeSpan.FromSeconds(GetScanInterval());
-            AppendExternalLog("INFO", "SYSTEM", $"扫描间隔已更新为 {_scanTimer.Interval.TotalSeconds} 秒。", DateTime.Now);
+            AppendExternalLog("ERROR", "SYSTEM", $"打开策略设置失败：{ex.Message}", DateTime.Now);
         }
+    }
 
-        AppendExternalLog("INFO", "SYSTEM", $"权益刷新间隔已更新为 {_equityTimer.Interval.TotalSeconds} 秒。", DateTime.Now);
+    /// <summary>
+    /// 执行异步操作并兜住所有异常。
+    /// RelayCommand 接收的是 async void lambda，未捕获异常会直接终止进程，
+    /// 所以所有命令入口都必须经过这里。
+    /// </summary>
+    private async Task RunSafeAsync(Func<Task> action, string operation)
+    {
+        try
+        {
+            await action();
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常取消，不记录
+        }
+        catch (Exception ex)
+        {
+            AppendExternalLog("ERROR", "SYSTEM", $"{operation}失败：{ex.Message}", DateTime.Now);
+        }
     }
 
     private void AddAccount()
-    {
-        var account = new AccountViewModel
+    {        var account = new AccountViewModel
         {
             AccountName = $"Account {Accounts.Count + 1}",
             ApiKey = string.Empty,
@@ -1064,8 +1100,8 @@ public class MainViewModel : ObservableObject
         Accounts.Clear();
         foreach (var account in accountViewModels)
         {
-            account.ShowNetValueCommand = new RelayCommand(async _ => await ShowNetValueForAccountAsync(account));
-            account.RefreshEquityCommand = new RelayCommand(async _ => await RefreshAccountEquityAsync(account));
+            account.ShowNetValueCommand = new RelayCommand(async _ => await RunSafeAsync(() => ShowNetValueForAccountAsync(account), "打开净值"));
+            account.RefreshEquityCommand = new RelayCommand(async _ => await RunSafeAsync(() => RefreshAccountEquityAsync(account), "刷新权益"));
             Accounts.Add(account);
         }
 

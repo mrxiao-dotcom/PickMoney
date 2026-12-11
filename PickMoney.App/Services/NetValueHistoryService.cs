@@ -74,15 +74,17 @@ public sealed class NetValueHistoryService
             existing.NetValue = netValue;
             existing.RecordedAt = now;
 
-            // 记录当天的分时快照（按分钟分桶，同一分钟覆盖）
+            // 分时快照按 8 小时时段分桶（0-8 / 8-16 / 16-24），每天最多 3 个点。
+            // 同一时段内重复记录只覆盖该时段，不再按分钟堆积。
+            var slotIndex = now.Hour / 8;
             existing.IntradayPoints ??= new List<IntradayNetValuePoint>();
-            var slot = existing.IntradayPoints.FirstOrDefault(item => item.Hour == now.Hour && item.Minute == now.Minute);
+            var slot = existing.IntradayPoints.FirstOrDefault(item => item.Hour / 8 == slotIndex);
             if (slot is null)
             {
                 existing.IntradayPoints.Add(new IntradayNetValuePoint
                 {
-                    Hour = now.Hour,
-                    Minute = now.Minute,
+                    Hour = slotIndex * 8,
+                    Minute = 0,
                     Equity = equity,
                     NetValue = netValue,
                     RecordedAt = now
@@ -90,6 +92,8 @@ public sealed class NetValueHistoryService
             }
             else
             {
+                slot.Hour = slotIndex * 8;
+                slot.Minute = 0;
                 slot.Equity = equity;
                 slot.NetValue = netValue;
                 slot.RecordedAt = now;
